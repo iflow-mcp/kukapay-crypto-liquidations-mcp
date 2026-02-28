@@ -27,6 +27,7 @@ class LiquidationEvent:
 class AppContext:
     binance_ws: Optional[websockets.WebSocketClientProtocol]
     liquidations: List[LiquidationEvent]
+    ws_connected: bool = False
 
 # Lifespan management for WebSocket connection
 @asynccontextmanager
@@ -34,19 +35,34 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     """Manage application lifecycle: WebSocket connection"""
     liquidations = []
     binance_ws = None
+    ws_connected = False
     try:
-        async with websockets.connect(BINANCE_WS_URL) as binance:
+        # Try to connect to WebSocket with timeout
+        async with websockets.connect(BINANCE_WS_URL, ping_timeout=10, close_timeout=1) as binance:
             binance_ws = binance
+            ws_connected = True
             ctx = AppContext(
                 binance_ws=binance_ws,
-                liquidations=liquidations
+                liquidations=liquidations,
+                ws_connected=ws_connected
             )
             # Start WebSocket listener
             asyncio.create_task(listen_binance_liquidations(ctx))
             yield ctx
+    except Exception as e:
+        # If WebSocket connection fails, still yield the context with empty liquidations
+        ctx = AppContext(
+            binance_ws=None,
+            liquidations=liquidations,
+            ws_connected=False
+        )
+        yield ctx
     finally:
         if binance_ws:
-            await binance_ws.close()
+            try:
+                await binance_ws.close()
+            except:
+                pass
 
 # WebSocket listener for Binance liquidations
 async def listen_binance_liquidations(ctx: AppContext):
@@ -69,13 +85,8 @@ async def listen_binance_liquidations(ctx: AppContext):
             if len(ctx.liquidations) > MAX_LIQUIDATIONS:
                 ctx.liquidations.pop(0)
     except Exception as e:
-        ctx.liquidations.append(LiquidationEvent(
-            symbol="ERROR",
-            side="NONE",
-            price=0.0,
-            quantity=0.0,
-            timestamp=int(asyncio.get_event_loop().time() * 1000),
-        ))
+        # Silently handle WebSocket errors
+        ctx.ws_connected = False
 
 # Initialize FastMCP server
 mcp = FastMCP(
@@ -104,7 +115,7 @@ def get_latest_liquidations(limit: int = 10, ctx: Context | None = None) -> str:
     
     # Generate Markdown table
     if not filtered:
-        return "No liquidation events available."
+        return "No liquidation events available. WebSocket may be connecting..."
     table = "| Symbol | Side | Price | Quantity | Time |\n"
     table += "|--------|------|-------|----------|------|\n"
     for event in filtered:
